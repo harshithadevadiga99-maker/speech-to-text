@@ -2,8 +2,10 @@
 
 Speak in Hindi, English, or a mix of both and watch the text appear live. Every session is saved to a database and managed from a dashboard (create, read, update, delete, search).
 
-**Live demo:** < https://speech-to-text-7mc8.onrender.com >
- **Demo video:** < https://drive.google.com/file/d/1q5SdZRXiGpEVUI9g_W_BpGy4f9wHEqxW/view?usp=drivesdk >
+**Live demo:** https://speech-to-text-7mc8.onrender.com
+**Demo video:** https://drive.google.com/file/d/1q5SdZRXiGpEVUI9g_W_BpGy4f9wHEqxW/view?usp=drivesdk
+
+> The demo runs on free tiers (Render + Neon). If it has been idle, the first load can take about a minute to wake up.
 
 ## How it works
 
@@ -21,7 +23,8 @@ Design choices
 - **Backend proxy**: the Gemini API key stays on the server and never reaches the browser.
 - **16 kHz PCM16 mono**: the input format Gemini Live expects; the browser captures at 44.1/48 kHz, so an AudioWorklet downsamples it.
 - **Save raw first, clean second**: a transcript is never lost if the clean-up model fails. Clean-up tries fallback models and verifies the scripts.
-- **SQLAlchemy**: SQLite for local use, PostgreSQL in production by changing only `DATABASE_URL`.
+- **Auto-reconnect**: if the Gemini Live connection drops mid-speech, the server reconnects and keeps buffering audio, so the recording does not stop by itself.
+- **SQLAlchemy**: SQLite for local use, PostgreSQL (Neon) in production, selected purely by environment variables.
 
 ## Run locally
 
@@ -53,15 +56,21 @@ docker build -t speech-to-text .
 docker run -p 8000:8000 --env-file .env speech-to-text
 ```
 
-## Configuration (`.env`)
+## Configuration (environment variables)
 
 | Variable | Purpose |
 |---|---|
 | `GEMINI_API_KEY` | Your key from aistudio.google.com |
 | `GEMINI_LIVE_MODEL` | Live transcription model |
 | `GEMINI_CLEAN_MODEL` / `GEMINI_CLEAN_FALLBACKS` | Text clean-up model and fallbacks |
-| `DATABASE_URL` | `sqlite:///./transcripts.db` or a PostgreSQL URL |
-| `LANGUAGE_CODES` | Optional language hint, e.g. `hi-IN,en-IN` |
+| `DATABASE_URL` | `sqlite:///./transcripts.db` (default) or a PostgreSQL URL |
+| `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_PORT` | Optional. If `DB_HOST` is set, the PostgreSQL URL is built from these and `DATABASE_URL` is ignored (avoids URL-encoding problems with passwords). Used for the Neon deployment. |
+
+## Deployment
+
+- **Backend + frontend:** Render (Docker web service, free tier).
+- **Database:** Neon PostgreSQL (free tier).
+- Secrets (`GEMINI_API_KEY`, database credentials) are set as Render environment variables and are not stored in the repository.
 
 ## API
 
@@ -76,5 +85,5 @@ pytest
 ## Known limitations / next steps
 - No authentication: all visitors share one history. Next: user accounts and per-user transcripts.
 - No rate limiting on the WebSocket. Next: per-IP limits and a maximum session length to protect API quota.
-- Free-tier hosts with SQLite lose data on redeploy. Use the PostgreSQL `DATABASE_URL` in production.
+- Free-tier hosts with SQLite lose data on redeploy, which is why production uses PostgreSQL.
 - Possible fallback: a self-hosted open-source model (e.g. Whisper) if the Gemini API is unavailable.
