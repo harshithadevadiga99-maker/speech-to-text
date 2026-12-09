@@ -176,7 +176,10 @@ async function start() {
     if (m.type === 'live_error' && recording) setStatus('Live Hindi conversion unavailable (' + m.message + '). Final text will still be fixed after Stop.', true);
     if (m.type === 'ready' && recording) setStatus('Listening… speak now');
     if (m.type === 'saved') { resetUI('Saved ✓ (fixing Hindi/English scripts in the background…)'); load(); }
-    if (m.type === 'status' && !recording && !busy) setStatus(m.text);
+    if (m.type === 'status') {
+      if (recording) setStatus(m.text, true);          // e.g. reconnecting while you are still speaking
+      else if (!busy) setStatus(m.text);
+    }
     if (m.type === 'clean') {
       if (!recording && !busy) {
         if (m.warning) setStatus('Saved ✓ but the text could not be fully cleaned: ' + m.warning, true);
@@ -187,7 +190,11 @@ async function start() {
     if (m.type === 'empty') resetUI('No speech detected, nothing saved.');
     if (m.type === 'error') { releaseMic(); resetUI('Error: ' + m.message); }
   };
-  ws.onclose = () => { if (recording || busy) { releaseMic(); resetUI(); } load(); };
+  ws.onclose = () => {
+    if (recording) { releaseMic(); resetUI('Connection lost while recording. Please try again.'); }
+    else if (busy) { releaseMic(); resetUI(); }
+    load();
+  };
   ws.onerror = () => {};
 
   try {

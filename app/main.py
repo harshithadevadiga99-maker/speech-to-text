@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
@@ -375,7 +376,10 @@ async def live_convert(client, context: str, segment: str) -> Tuple[Optional[str
 @app.websocket("/ws/transcribe")
 async def transcribe(ws: WebSocket):
     """Browser sends raw PCM16 mono 16 kHz binary frames; a text frame {"type":"stop"} ends the session.
-    Server sends JSON: {type: interim|final|saved|clean|error, ...}. The Gemini key never leaves the server."""
+    Server sends JSON: {type: interim|final|saved|clean|status|error, ...}. The Gemini key never leaves the server.
+
+    The browser connection is decoupled from the Gemini connection: if Gemini drops mid-speech we reconnect
+    and keep going, buffering audio meanwhile, so the recording does not stop by itself."""
     await ws.accept()
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -388,98 +392,154 @@ async def transcribe(ws: WebSocket):
 
     client = genai.Client(api_key=api_key)
     finals: List[str] = []
+    audio_q: asyncio.Queue = asyncio.Queue()  # bytes from the browser; None = browser asked to stop
     stop_requested = asyncio.Event()
     new_chunk = asyncio.Event()
     live = {"converted": "", "done": 0, "warned": False}  # converted text so far, and how many raw chunks it covers
+    MAX_RECONNECTS = 8
 
-    try:
-        async with client.aio.live.connect(model=MODEL, config=_live_config()) as session:
-            await ws.send_json({"type": "ready"})
-
-            async def pump_audio():
-                try:
-                    while True:
-                        msg = await ws.receive()
-                        if msg["type"] == "websocket.disconnect":
-                            break
-                        if msg.get("bytes"):
-                            await session.send_realtime_input(
-                                audio=types.Blob(data=msg["bytes"], mime_type="audio/pcm;rate=16000")
-                            )
-                        elif msg.get("text"):
-                            if json.loads(msg["text"]).get("type") == "stop":
-                                break
-                finally:
-                    stop_requested.set()
-                    try:
-                        await session.send_realtime_input(audio_stream_end=True)
-                    except Exception:
-                        pass
-
-            async def pump_text():
-                while True:  # receive() ends after each model turn, so loop for the whole session
-                    async for resp in session.receive():
-                        sc = resp.server_content
-                        if not sc:
-                            continue
-                        interim = getattr(sc, "interim_input_transcription", None)
-                        if interim and interim.text:
-                            await ws.send_json({"type": "interim", "text": interim.text})
-                        if sc.input_transcription and sc.input_transcription.text:
-                            # chunks carry their own spacing, so keep them as-is
-                            finals.append(sc.input_transcription.text)
-                            await ws.send_json({"type": "final", "text": sc.input_transcription.text})
-                            new_chunk.set()
-
-            async def live_clean_worker():
-                """While the user speaks: after every short pause, convert the new words to the right scripts."""
-                while True:
-                    await new_chunk.wait()
-                    await asyncio.sleep(0.3)  # debounce: let a few more chunks arrive
-                    new_chunk.clear()
-                    n = len(finals)
-                    seg = ""
-                    for c in finals[live["done"]:n]:
-                        seg = join_chunks(seg, c)
-                    seg = seg.strip()
-                    if not seg:
-                        live["done"] = n
-                        continue
-                    out, err = await live_convert(client, live["converted"][-300:], seg)
-                    if out is None:
-                        if err and not live["warned"]:
-                            live["warned"] = True
-                            try:
-                                await ws.send_json({"type": "live_error", "message": err})
-                            except Exception:
-                                return
-                        continue  # keep the raw tail; the next chunk triggers another try
-                    live["converted"] = (live["converted"] + " " + out).strip() if live["converted"] else out
-                    live["done"] = n
-                    try:
-                        await ws.send_json({"type": "live_clean", "text": live["converted"], "done": n})
-                    except Exception:
-                        return
-
-            audio_task = asyncio.create_task(pump_audio())
-            live_task = asyncio.create_task(live_clean_worker())
-            text_task = asyncio.create_task(pump_text())
-            await audio_task
-            # give the model a moment to flush the last utterance, then stop listening
-            try:
-                await asyncio.wait_for(asyncio.shield(text_task), timeout=1.5)
-            except (asyncio.TimeoutError, Exception):
-                pass
-            text_task.cancel()
-            live_task.cancel()
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:  # network / auth / model errors
-        log.exception("transcription session failed")
+    async def safe_send(payload: dict) -> bool:
         try:
-            await ws.send_json({"type": "error", "message": str(e)})
+            await ws.send_json(payload)
+            return True
         except Exception:
-            pass
+            return False
+
+    async def read_browser():
+        """Read audio / stop messages from the browser and queue them."""
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                if msg.get("bytes"):
+                    audio_q.put_nowait(msg["bytes"])
+                elif msg.get("text"):
+                    try:
+                        if json.loads(msg["text"]).get("type") == "stop":
+                            break
+                    except ValueError:
+                        pass
+        except Exception:
+            log.exception("browser reader failed")
+        finally:
+            stop_requested.set()
+            audio_q.put_nowait(None)
+
+    async def send_audio(session):
+        """Forward queued audio to the current Gemini session. Returns when the browser has stopped."""
+        while True:
+            data = await audio_q.get()
+            if data is None:
+                try:
+                    await session.send_realtime_input(audio_stream_end=True)
+                except Exception:
+                    pass
+                return
+            await session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+
+    async def recv(session):
+        """Collect transcript chunks from the current Gemini session. Raises if the session dies."""
+        empty = 0
+        while True:  # receive() ends after each model turn, so loop for the whole session
+            got = False
+            async for resp in session.receive():
+                got = True
+                sc = resp.server_content
+                if not sc:
+                    continue
+                interim = getattr(sc, "interim_input_transcription", None)
+                if interim and interim.text:
+                    await safe_send({"type": "interim", "text": interim.text})
+                if sc.input_transcription and sc.input_transcription.text:
+                    # chunks carry their own spacing, so keep them as-is
+                    finals.append(sc.input_transcription.text)
+                    await safe_send({"type": "final", "text": sc.input_transcription.text})
+                    new_chunk.set()
+            if got:
+                empty = 0
+            else:  # a closed session returns immediately; don't spin forever
+                empty += 1
+                if empty > 20:
+                    raise ConnectionError("Gemini session closed")
+                await asyncio.sleep(0.1)
+
+    async def live_clean_worker():
+        """While the user speaks: after every short pause, convert the new words to the right scripts."""
+        while True:
+            await new_chunk.wait()
+            await asyncio.sleep(0.3)  # debounce: let a few more chunks arrive
+            new_chunk.clear()
+            n = len(finals)
+            seg = ""
+            for c in finals[live["done"]:n]:
+                seg = join_chunks(seg, c)
+            seg = seg.strip()
+            if not seg:
+                live["done"] = n
+                continue
+            out, err = await live_convert(client, live["converted"][-300:], seg)
+            if out is None:
+                if err and not live["warned"]:
+                    live["warned"] = True
+                    if not await safe_send({"type": "live_error", "message": err}):
+                        return
+                continue  # keep the raw tail; the next chunk triggers another try
+            live["converted"] = (live["converted"] + " " + out).strip() if live["converted"] else out
+            live["done"] = n
+            if not await safe_send({"type": "live_clean", "text": live["converted"], "done": n}):
+                return
+
+    reader_task = asyncio.create_task(read_browser())
+    live_task = asyncio.create_task(live_clean_worker())
+
+    finished = False
+    reconnects = 0
+    first_connect = True
+    try:
+        while not finished:
+            started = time.monotonic()
+            try:
+                async with client.aio.live.connect(model=MODEL, config=_live_config()) as session:
+                    await safe_send({"type": "ready"} if first_connect else {"type": "status", "text": "Reconnected"})
+                    first_connect = False
+                    sender = asyncio.create_task(send_audio(session))
+                    receiver = asyncio.create_task(recv(session))
+                    done, _ = await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+
+                    if sender in done and not sender.cancelled() and sender.exception() is None:
+                        # the browser stopped normally: give Gemini a moment to flush the last words
+                        finished = True
+                        try:
+                            await asyncio.wait_for(asyncio.shield(receiver), timeout=1.5)
+                        except Exception:
+                            pass
+                        receiver.cancel()
+                        await asyncio.gather(sender, receiver, return_exceptions=True)
+                    else:
+                        # Gemini dropped the session while the user is still talking
+                        for t in (sender, receiver):
+                            t.cancel()
+                        results = await asyncio.gather(sender, receiver, return_exceptions=True)
+                        err = next((r for r in results if isinstance(r, Exception)), None)
+                        raise err or ConnectionError("Gemini session ended")
+            except WebSocketDisconnect:
+                break
+            except Exception as e:
+                log.exception("Gemini live session failed: %r", e)
+                if stop_requested.is_set():
+                    break  # user already pressed Stop; just save what we have
+                if time.monotonic() - started > 20:
+                    reconnects = 0  # it ran for a while, so this is a fresh problem
+                reconnects += 1
+                if reconnects > MAX_RECONNECTS:
+                    await safe_send({"type": "error", "message": f"Lost connection to the speech service: {e}"})
+                    break
+                await safe_send({"type": "status", "text": "Connection hiccup, reconnecting…"})
+                await asyncio.sleep(min(0.5 * reconnects, 3))
+    finally:
+        live_task.cancel()
+        reader_task.cancel()
 
     full = ""
     for chunk in finals:
@@ -493,11 +553,8 @@ async def transcribe(ws: WebSocket):
             db.add(row)
             db.commit()
             row_id = row.id
-        try:
-            await ws.send_json({"type": "saved", "id": row_id})
-            await ws.send_json({"type": "status", "text": "Saved. Cleaning up the text…"})
-        except Exception:
-            pass
+        await safe_send({"type": "saved", "id": row_id})
+        await safe_send({"type": "status", "text": "Saved. Cleaning up the text…"})
         # 2) fix scripts / punctuation and update the same row
         cleaned, err = await clean_text(client, full)
         if cleaned != full:
@@ -507,15 +564,9 @@ async def transcribe(ws: WebSocket):
                     row.text = cleaned
                     row.title = make_title(cleaned)
                     db.commit()
-        try:
-            await ws.send_json({"type": "clean", "text": cleaned, "id": row_id, "warning": err})
-        except Exception:
-            pass
+        await safe_send({"type": "clean", "text": cleaned, "id": row_id, "warning": err})
     else:
-        try:
-            await ws.send_json({"type": "empty"})
-        except Exception:
-            pass
+        await safe_send({"type": "empty"})
     try:
         await ws.close()
     except Exception:
