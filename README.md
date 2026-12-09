@@ -2,7 +2,7 @@
 
 Speak in Hindi, English, or a mix of both and watch the text appear live. Every session is saved to a database and managed from a dashboard (create, read, update, delete, search).
 
-**Live demo:** <YOUR-DEPLOYED-URL> ·
+**Live demo:** < https://speech-to-text-7mc8.onrender.com >
  **Demo video:** < https://drive.google.com/file/d/1q5SdZRXiGpEVUI9g_W_BpGy4f9wHEqxW/view?usp=drivesdk >
 
 ## How it works
