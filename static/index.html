@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Speech to Text</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;600&family=Noto+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2230; --mute:#6b7385; --line:#e3e6ec; --acc:#3b5bdb; --red:#d6336c; }
+  * { box-sizing:border-box }
+  body { margin:0; font:15px/1.6 "Noto Sans","Noto Sans Devanagari",system-ui,sans-serif; background:var(--bg); color:var(--ink) }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 64px }
+  h1 { font-size:22px; margin:0 0 16px }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px }
+  button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:8px; padding:8px 14px; cursor:pointer }
+  button:hover { border-color:var(--acc) }
+  button.primary { background:var(--acc); color:#fff; border-color:var(--acc) }
+  button.rec { background:var(--red); color:#fff; border-color:var(--red) }
+  button.danger { color:var(--red) }
+  #live { min-height:96px; font-size:18px; white-space:pre-wrap; margin-top:12px }
+  #interim { color:var(--mute) }
+  #status { color:var(--mute); font-size:13px; margin-left:10px }
+  #status.warn { color:#b45309 }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+  input[type=search], input[type=text], textarea { font:inherit; width:100%; padding:8px; border:1px solid var(--line); border-radius:8px }
+  textarea { min-height:90px }
+  .item .meta { color:var(--mute); font-size:12px; margin-bottom:6px }
+  .item h3 { margin:0 0 4px; font-size:15px }
+  .item p { margin:0 0 10px; white-space:pre-wrap }
+  .grow { flex:1 }
+</style>
+</head>
+<body>
+<main>
+  <h1>🎙️ Real-time Speech to Text</h1>
+
+  <div class="card">
+    <div class="row">
+      <button id="btn" class="primary">Start speaking</button>
+      <span id="status">Idle. Hindi, English or a mix of both.</span>
+    </div>
+    <div id="live"><span id="final"></span> <span id="interim"></span></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:12px">
+      <h2 style="margin:0;font-size:17px" class="grow">History</h2>
+      <input type="search" id="q" placeholder="Search…" style="max-width:240px">
+      <button id="new">+ Add manually</button>
+    </div>
+    <div id="list"></div>
+  </div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const api = (path, opts = {}) => fetch('/api/transcriptions' + path, {
+  headers: {'Content-Type': 'application/json'}, ...opts
+}).then(async r => { if (!r.ok) throw new Error(await r.text()); return r.status === 204 ? null : r.json(); });
+
+// ---------- CRUD UI ----------
+const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function load() {
+  const q = $('#q').value.trim();
+  const rows = await api(q ? '?q=' + encodeURIComponent(q) : '');
+  $('#list').innerHTML = rows.length ? rows.map(r => `
+    <div class="item" data-id="${r.id}" style="border-top:1px solid var(--line);padding-top:12px;margin-top:12px">
+      <div class="meta">${new Date(r.created_at).toLocaleString()}</div>
+      <h3>${esc(r.title || '(untitled)')}</h3>
+      <p>${esc(r.text)}</p>
+      <div class="row"><button data-act="edit">Edit</button><button data-act="clean">Re-clean</button><button class="danger" data-act="del">Delete</button></div>
+    </div>`).join('') : '<p style="color:var(--mute)">No transcriptions yet.</p>';
+}
+$('#q').oninput = () => load();
+$('#new').onclick = () => openEditor();
+$('#list').onclick = async e => {
+  const act = e.target.dataset.act; if (!act) return;
+  const id = e.target.closest('.item').dataset.id;
+  if (act === 'del') { if (confirm('Delete this transcription?')) { await api('/' + id, {method:'DELETE'}); load(); } }
+  if (act === 'edit') openEditor(await api('/' + id));
+  if (act === 'clean') {
+    const btn = e.target; btn.disabled = true; btn.textContent = 'Cleaning…';
+    try { await api('/' + id + '/clean', {method:'POST'}); } catch (err) { alert('Re-clean failed: ' + err.message); }
+    load();
+  }
+};
+function openEditor(row) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.innerHTML = `<input type="text" placeholder="Title" value="${esc(row?.title || '')}" style="margin-bottom:8px">
+    <textarea placeholder="Text">${esc(row?.text || '')}</textarea>
+    <div class="row" style="margin-top:8px"><button class="primary">Save</button><button>Cancel</button></div>`;
+  $('#list').prepend(el);
+  const [title, text] = el.querySelectorAll('input,textarea');
+  const [save, cancel] = el.querySelectorAll('button');
+  cancel.onclick = () => el.remove();
+  save.onclick = async () => {
+    const body = JSON.stringify({title: title.value, text: text.value});
+    await (row ? api('/' + row.id, {method:'PUT', body}) : api('', {method:'POST', body}));
+    load();
+  };
+}
+
+// ---------- live transcription ----------
+let ws, ctx, stream, node, recording = false, busy = false, queue = [], safety;
+
+// live text = already-converted part (from the server) + raw chunks that are still waiting to be converted
+let chunks = [], converted = '', doneN = 0;
+const SENT_END = /[.?!,;:\u0964]$/;
+const joinChunks = (prev, next) => (prev && next && SENT_END.test(prev) && !/^\s/.test(next)) ? prev + ' ' + next : prev + next;
+function renderLive() {
+  const pending = chunks.slice(doneN).reduce(joinChunks, '').trimStart();
+  const sep = converted && pending ? ' ' : '';
+  $('#final').textContent = converted + sep + pending;
+}
+function resetLive() { chunks = []; converted = ''; doneN = 0; $('#final').textContent = ''; $('#interim').textContent = ''; }
+
+const workletSrc = `
+class PCM extends AudioWorkletProcessor {
+  constructor(){ super(); this.buf=[]; this.n=0; this.ratio=sampleRate/16000; this.pos=0; }
+  process(inputs){
+    const ch = inputs[0][0]; if(!ch) return true;
+    // naive linear-resample to 16 kHz
+    for (; this.pos < ch.length; this.pos += this.ratio) {
+      const i = Math.floor(this.pos), f = this.pos - i;
+      const s = ch[i] + ((ch[i+1] ?? ch[i]) - ch[i]) * f;
+      this.buf.push(Math.max(-1, Math.min(1, s)));
+    }
+    this.pos -= ch.length;
+    if (this.buf.length >= 1600) {            // ~100 ms @16k
+      const out = new Int16Array(this.buf.length);
+      for (let k=0;k<out.length;k++) out[k] = this.buf[k] < 0 ? this.buf[k]*0x8000 : this.buf[k]*0x7FFF;
+      this.port.postMessage(out.buffer, [out.buffer]); this.buf = [];
+    }
+    return true;
+  }
+}
+registerProcessor('pcm', PCM);`;
+
+const setBtn = (text, cls, disabled = false) => { const b = $('#btn'); b.textContent = text; b.className = cls; b.disabled = disabled; };
+const setStatus = (text, warn = false) => { const s = $('#status'); s.textContent = text; s.className = warn ? 'warn' : ''; };
+
+// back to a clean, ready-to-record screen (blank text)
+function resetUI(status) {
+  clearTimeout(safety);
+  recording = false; busy = false; queue = [];
+  resetLive();
+  setBtn('Start speaking', 'primary');
+  setStatus(status || 'Idle. Hindi, English or a mix of both.');
+}
+
+function releaseMic() {
+  try { if (node) node.port.onmessage = null; } catch (e) {}
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close().catch(() => {});
+  stream = ctx = node = null;
+}
+
+async function start() {
+  busy = true; queue = [];
+  resetLive();
+  setBtn('Connecting…', 'primary', true);
+  setStatus('Starting the microphone…');
+
+  // open the socket while the microphone starts, so both get ready at the same time
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/transcribe');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { queue.forEach(c => ws.send(c)); queue = []; };
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'interim') $('#interim').textContent = m.text;
+    if (m.type === 'final') { chunks.push(m.text); renderLive(); $('#interim').textContent = ''; }
+    if (m.type === 'live_clean') { converted = m.text; doneN = m.done; renderLive(); if (recording) setStatus('Listening… speak now'); }
+    if (m.type === 'live_error' && recording) setStatus('Live Hindi conversion unavailable (' + m.message + '). Final text will still be fixed after Stop.', true);
+    if (m.type === 'ready' && recording) setStatus('Listening… speak now');
+    if (m.type === 'saved') { resetUI('Saved ✓ (fixing Hindi/English scripts in the background…)'); load(); }
+    if (m.type === 'status' && !recording && !busy) setStatus(m.text);
+    if (m.type === 'clean') {
+      if (!recording && !busy) {
+        if (m.warning) setStatus('Saved ✓ but the text could not be fully cleaned: ' + m.warning, true);
+        else setStatus('Saved ✓ and cleaned (Hindi in हिंदी, English in English).');
+      }
+      load();
+    }
+    if (m.type === 'empty') resetUI('No speech detected, nothing saved.');
+    if (m.type === 'error') { releaseMic(); resetUI('Error: ' + m.message); }
+  };
+  ws.onclose = () => { if (recording || busy) { releaseMic(); resetUI(); } load(); };
+  ws.onerror = () => {};
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, channelCount:1}});
+    ctx = new AudioContext();
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc], {type:'application/javascript'})));
+    node = new AudioWorkletNode(ctx, 'pcm');
+    ctx.createMediaStreamSource(stream).connect(node);
+  } catch (e) {
+    ws.close(); releaseMic(); resetUI('Mic error: ' + e.message); return;
+  }
+  // keep early audio instead of dropping it while the socket is still connecting
+  node.port.onmessage = e => { ws.readyState === 1 ? ws.send(e.data) : queue.push(e.data); };
+  recording = true;
+  setBtn('Stop', 'rec');
+  setStatus('Listening…');
+}
+
+function stop() {
+  recording = false;
+  setBtn('Saving…', 'primary', true);
+  setStatus('Saving…');
+  releaseMic();                                   // release the mic immediately
+  if (ws?.readyState === 1) ws.send(JSON.stringify({type:'stop'}));
+  else resetUI();
+  // safety net: never leave the button stuck
+  safety = setTimeout(() => { if (busy) resetUI('Done.'); load(); }, 15000);
+}
+
+$('#btn').onclick = () => { if (recording) stop(); else if (!busy) start(); };
+load();
+</script>
+</body>
+</html>
